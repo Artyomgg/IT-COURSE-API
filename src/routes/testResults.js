@@ -2,13 +2,132 @@
 const express = require('express')
 const router = express.Router()
 const TestResult = require('../models/TestResult.js')
+const Room = require('../models/Room.js')
 const { authenticateToken } = require('../middleware/auth.js')
+
+// ============================================
+// 🔥 ХЕЛПЕРЫ ДЛЯ КОМНАТЫ УРОКА
+// ============================================
+function normalizeClass(str) {
+	return String(str || '')
+		.toUpperCase()
+		.replace(/\s+/g, '')
+		.replace(/-/g, '')
+		.trim()
+}
+
+async function findActiveRoom({ teacherId, teacherName, school, className }) {
+	const cls = normalizeClass(className)
+	if (!cls) return null
+
+	const candidates = await Room.find({
+		status: 'active',
+		className: { $exists: true, $ne: '' },
+	}).lean()
+
+	return (
+		candidates.find(r => {
+			if (normalizeClass(r.className) !== cls) return false
+
+			// приоритет — по teacher_id (строковому), он точный
+			if (teacherId && r.teacherId && String(r.teacherId) === String(teacherId)) {
+				// school тоже проверяем, если есть
+				if (
+					school &&
+					r.school &&
+					r.school.trim().toLowerCase() !== String(school).trim().toLowerCase()
+				)
+					return false
+				return true
+			}
+
+			// fallback — по ФИО учителя
+			if (
+				teacherName &&
+				r.teacherName &&
+				r.teacherName.trim().toLowerCase() === String(teacherName).trim().toLowerCase()
+			) {
+				if (
+					school &&
+					r.school &&
+					r.school.trim().toLowerCase() !== String(school).trim().toLowerCase()
+				)
+					return false
+				return true
+			}
+
+			return false
+		}) || null
+	)
+}
+
+async function syncRoomWithResult(req, data) {
+	try {
+		const room = await findActiveRoom({
+			teacherId: data.teacher_id,
+			teacherName: data.teacher_name,
+			school: data.school,
+			className: data.student_class,
+		})
+		if (!room) return
+
+		const roomDoc = await Room.findById(room._id)
+		if (!roomDoc || roomDoc.status !== 'active') return
+
+		const fullName = `${data.student_last_name || ''} ${data.student_first_name || ''}`.trim()
+		const clientId = `${normalizeClass(data.student_class)}_${(data.student_last_name || '').toLowerCase()}_${(data.student_first_name || '').toLowerCase()}_${data.test_id}`
+
+		// 🔥 уникальность: один ученик + один тест = одна запись в комнате
+		let participant = roomDoc.participants.find(p => p.clientId === clientId)
+		if (!participant) {
+			roomDoc.participants.push({
+				clientId,
+				name: fullName || 'Ученик',
+				testId: Number(data.test_id),
+				testTitle: data.test_title || '',
+				joinedAt: new Date(),
+				status: 'joined',
+			})
+			participant = roomDoc.participants[roomDoc.participants.length - 1]
+		}
+
+		if (participant.status === 'submitted') return
+
+		participant.status = 'submitted'
+		participant.submittedAt = new Date()
+		participant.testId = Number(data.test_id)
+		participant.testTitle = data.test_title || ''
+		participant.score = Number(data.score) || 0
+		participant.maxScore = Number(data.max_score) || 0
+		participant.percent =
+			typeof data.percentage === 'number' && !Number.isNaN(data.percentage)
+				? Math.round(data.percentage)
+				: participant.maxScore > 0
+					? Math.round((participant.score / participant.maxScore) * 100)
+					: 0
+		participant.answers = Object.entries(data.answers || {}).map(([questionId, answer]) => ({
+			questionId,
+			answer,
+			correct: false,
+		}))
+		participant.durationSec = 0
+
+		await roomDoc.save()
+
+		const io = req.app.get('io')
+		if (io) {
+			io.to(`room:${roomDoc.code}`).emit('room:state', roomDoc)
+			io.to(`room:${roomDoc.code}`).emit('room:result', participant)
+		}
+	} catch (e) {
+		console.error('⚠️ syncRoomWithResult error:', e.message)
+	}
+}
 
 // ============================================
 // ✅ ПУБЛИЧНЫЕ МАРШРУТЫ
 // ============================================
 
-// ============ POST / — Создать результат ============
 router.post('/', async (req, res) => {
 	try {
 		const resultData = req.body
@@ -20,6 +139,8 @@ router.post('/', async (req, res) => {
 		const result = new TestResult(resultData)
 		await result.save()
 
+		await syncRoomWithResult(req, resultData)
+
 		res.status(201).json(result)
 	} catch (err) {
 		console.error('❌ Ошибка сохранения результата:', err)
@@ -27,8 +148,6 @@ router.post('/', async (req, res) => {
 	}
 })
 
-// ============ GET /students — Ученики (ПУБЛИЧНЫЙ, для подсказок) ============
-// Можно фильтровать только по школе, класс не обязателен
 router.get('/students', async (req, res) => {
 	try {
 		const { school, teacher } = req.query
@@ -41,7 +160,6 @@ router.get('/students', async (req, res) => {
 			'student_first_name student_last_name student_class',
 		)
 
-		// Уникальные по нормализованному ФИО
 		const seen = new Set()
 		const uniqueStudents = []
 		results.forEach(r => {
@@ -71,14 +189,12 @@ router.get('/students', async (req, res) => {
 // 🔒 АДМИНСКИЕ МАРШРУТЫ
 // ============================================
 
-// ============ GET / — Получить результаты (С ФИЛЬТРАЦИЕЙ ПО РОЛИ) ============
 router.get('/', authenticateToken, async (req, res) => {
 	try {
 		const { class: classFilter, testId, student, dateFrom, dateTo, testTitle } = req.query
 
 		let query = {}
 
-		// 🔥 ФИЛЬТРАЦИЯ ПО РОЛИ
 		if (req.user.role === 'teacher') {
 			query.teacher_id = String(req.user.id)
 		} else if (req.user.role === 'school_admin') {
@@ -87,7 +203,6 @@ router.get('/', authenticateToken, async (req, res) => {
 			}
 		}
 
-		// Дополнительные фильтры
 		if (classFilter) query.student_class = classFilter
 		if (testId) query.test_id = parseInt(testId)
 		if (testTitle) query.test_title = { $regex: testTitle, $options: 'i' }
@@ -112,7 +227,6 @@ router.get('/', authenticateToken, async (req, res) => {
 	}
 })
 
-// ============ POST /batch ============
 router.post('/batch', authenticateToken, async (req, res) => {
 	try {
 		const { results } = req.body
@@ -129,7 +243,6 @@ router.post('/batch', authenticateToken, async (req, res) => {
 	}
 })
 
-// ============ DELETE /:id ============
 router.delete('/:id', authenticateToken, async (req, res) => {
 	try {
 		const { id } = req.params
@@ -154,7 +267,6 @@ router.delete('/:id', authenticateToken, async (req, res) => {
 	}
 })
 
-// ============ GET /metadata ============
 router.get('/metadata', authenticateToken, async (req, res) => {
 	try {
 		let query = {}
@@ -186,7 +298,6 @@ router.get('/metadata', authenticateToken, async (req, res) => {
 	}
 })
 
-// ============ DELETE /clean ============
 router.delete('/clean', authenticateToken, async (req, res) => {
 	try {
 		const { maxRecords = 10000, maxAgeDays = 180 } = req.query
